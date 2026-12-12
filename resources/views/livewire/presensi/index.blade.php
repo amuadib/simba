@@ -2,15 +2,22 @@
 
 use App\Models\Pembelajaran;
 use App\Models\Presensi;
+use App\Models\Jurnal;
 use App\Models\Siswa;
 use App\Models\TahunAjaran;
 use App\Models\AnggotaPembelajaran;
 use Illuminate\Support\Str;
+use Illuminate\Validation\Rule;
+use Illuminate\Validation\ValidationException;
 use Carbon\Carbon;
 use Livewire\Volt\Component;
 
 new class extends Component {
+    public $periode = 'bulan'; // 'bulan', 'tahun_ajaran', 'tanggal'
     public $bulan = '';
+    public $tanggal_awal = '';
+    public $tanggal_akhir = '';
+    public $isCompactDateList = false;
     public $pembelajaran_id = '';
     public $search = '';
     public $filterStatus = 'all'; // 'all', 'alpa', 'izin_sakit', 'kurang'
@@ -32,6 +39,14 @@ new class extends Component {
     {
         $this->pembelajaran_id = request()->pembelajaran_id ?? '';
         $this->bulan = request()->bulan ?? date('Y-m');
+        $reqPeriode = request()->periode ?? 'bulan';
+        $this->periode = in_array($reqPeriode, ['bulan', 'tahun_ajaran', 'tanggal']) ? $reqPeriode : 'bulan';
+        $this->tanggal_awal = request()->tanggal_awal ?? date('Y-m-01');
+        $this->tanggal_akhir = request()->tanggal_akhir ?? date('Y-m-d');
+
+        if ($this->tanggal_akhir < $this->tanggal_awal) {
+            $this->tanggal_akhir = $this->tanggal_awal;
+        }
 
         if (empty($this->pembelajaran_id)) {
             $first = $this->pembelajaranList->first();
@@ -43,21 +58,52 @@ new class extends Component {
         $this->loadRekap();
     }
 
+    public function setPeriode($mode)
+    {
+        if (!in_array($mode, ['bulan', 'tahun_ajaran', 'tanggal'])) {
+            return;
+        }
+
+        $this->periode = $mode;
+        $this->resetValidation();
+
+        if ($mode === 'tanggal') {
+            if (empty($this->tanggal_awal)) {
+                $this->tanggal_awal = !empty($this->bulan) ? $this->bulan . '-01' : date('Y-m-01');
+            }
+            if (empty($this->tanggal_akhir)) {
+                $this->tanggal_akhir = date('Y-m-d');
+            }
+            if ($this->tanggal_akhir < $this->tanggal_awal) {
+                $this->tanggal_akhir = date('Y-m-t', strtotime($this->tanggal_awal));
+            }
+        } elseif ($mode === 'bulan' && empty($this->bulan)) {
+            $this->bulan = date('Y-m');
+        }
+
+        $this->loadRekap();
+    }
+
     public function prevMonth()
     {
-        $this->bulan = Carbon::parse($this->bulan . '-01')->subMonth()->format('Y-m');
+        $base = preg_match('/^\d{4}-\d{2}$/', (string) $this->bulan) ? $this->bulan . '-01' : date('Y-m-01');
+        $this->bulan = Carbon::parse($base)->subMonth()->format('Y-m');
+        $this->resetValidation();
         $this->loadRekap();
     }
 
     public function nextMonth()
     {
-        $this->bulan = Carbon::parse($this->bulan . '-01')->addMonth()->format('Y-m');
+        $base = preg_match('/^\d{4}-\d{2}$/', (string) $this->bulan) ? $this->bulan . '-01' : date('Y-m-01');
+        $this->bulan = Carbon::parse($base)->addMonth()->format('Y-m');
+        $this->resetValidation();
         $this->loadRekap();
     }
 
     public function setBulanCurrent()
     {
         $this->bulan = date('Y-m');
+        $this->resetValidation();
         $this->loadRekap();
     }
 
@@ -71,11 +117,71 @@ new class extends Component {
         $this->loadRekap();
     }
 
+    public function updatedTanggalAwal()
+    {
+        $this->loadRekap();
+    }
+
+    public function updatedTanggalAkhir()
+    {
+        $this->loadRekap();
+    }
+
+    protected function validatePeriode(): bool
+    {
+        $this->resetValidation();
+
+        try {
+            if ($this->periode === 'bulan') {
+                $this->validate([
+                    'bulan' => ['required', 'date_format:Y-m'],
+                ], [
+                    'bulan.required' => 'Periode bulan wajib dipilih.',
+                    'bulan.date_format' => 'Format bulan tidak valid (YYYY-MM).',
+                ]);
+            } elseif ($this->periode === 'tanggal') {
+                $this->validate([
+                    'tanggal_awal' => ['required', 'date'],
+                    'tanggal_akhir' => [
+                        'required',
+                        'date',
+                        Rule::when(
+                            !empty($this->tanggal_awal) && strtotime((string) $this->tanggal_awal) !== false,
+                            ['after_or_equal:tanggal_awal']
+                        ),
+                        function ($attribute, $value, $fail) {
+                            if (!empty($this->tanggal_awal) && strtotime((string) $this->tanggal_awal) !== false && !empty($value) && strtotime((string) $value) !== false) {
+                                $start = Carbon::parse($this->tanggal_awal);
+                                $end = Carbon::parse($value);
+                                if ($end->gte($start) && $start->diffInDays($end) > 366) {
+                                    $fail('Rentang tanggal maksimal 366 hari (1 tahun).');
+                                }
+                            }
+                        },
+                    ],
+                ], [
+                    'tanggal_awal.required' => 'Tanggal awal wajib diisi.',
+                    'tanggal_awal.date' => 'Format tanggal awal tidak valid.',
+                    'tanggal_akhir.required' => 'Tanggal akhir wajib diisi.',
+                    'tanggal_akhir.date' => 'Format tanggal akhir tidak valid.',
+                    'tanggal_akhir.after_or_equal' => 'Tanggal akhir tidak boleh lebih awal dari tanggal awal.',
+                ]);
+            }
+        } catch (ValidationException $e) {
+            $this->setErrorBag($e->validator->errors());
+            $this->dispatch('toast', message: $e->validator->errors()->first(), type: 'error');
+            return false;
+        }
+
+        return true;
+    }
+
     public function loadRekap()
     {
         $this->rekap = [];
         $this->tglList = [];
         $this->dailyTotals = [];
+        $this->isCompactDateList = false;
         $this->stats = [
             'total_siswa' => 0,
             'total_h' => 0,
@@ -86,22 +192,89 @@ new class extends Component {
             'total_pertemuan' => 0,
         ];
 
+        if (!$this->validatePeriode()) {
+            return;
+        }
+
         if ($this->pembelajaran_id) {
             $this->selectedPembelajaran = Pembelajaran::with(['pelajaran', 'tahunAjaran', 'jadwal.user'])->find($this->pembelajaran_id);
 
-            $start = "$this->bulan-01";
-            $end = date('Y-m-t', strtotime($start));
-
-            $period = new \DatePeriod(new \DateTime($start), new \DateInterval('P1D'), (new \DateTime($end))->modify('+1 day'));
-
             $dayNames = [1 => 'Sen', 2 => 'Sel', 3 => 'Rab', 4 => 'Kam', 5 => 'Jum', 6 => 'Sab', 7 => 'Ahd'];
+            $dateStrings = [];
 
-            foreach ($period as $d) {
-                $dayNum = (int) $d->format('N');
-                $dateStr = $d->format('Y-m-d');
+            if ($this->periode === 'bulan') {
+                $start = "$this->bulan-01";
+                $end = date('Y-m-t', strtotime($start));
+
+                $period = new \DatePeriod(new \DateTime($start), new \DateInterval('P1D'), (new \DateTime($end))->modify('+1 day'));
+                foreach ($period as $d) {
+                    $dateStrings[] = $d->format('Y-m-d');
+                }
+
+                $presensiData = Presensi::where('pembelajaran_id', $this->pembelajaran_id)
+                    ->whereBetween('tanggal', [$start, $end])
+                    ->get();
+            } elseif ($this->periode === 'tahun_ajaran') {
+                $this->isCompactDateList = true;
+
+                $presensiData = Presensi::where('pembelajaran_id', $this->pembelajaran_id)
+                    ->orderBy('tanggal')
+                    ->get();
+
+                $jurnalDates = Jurnal::where('pembelajaran_id', $this->pembelajaran_id)
+                    ->pluck('tanggal')
+                    ->map(fn($t) => Carbon::parse($t)->format('Y-m-d'));
+
+                $presensiDates = $presensiData->pluck('tanggal')
+                    ->map(fn($t) => Carbon::parse($t)->format('Y-m-d'));
+
+                $dateStrings = $presensiDates->merge($jurnalDates)
+                    ->unique()
+                    ->sort()
+                    ->values()
+                    ->toArray();
+            } else {
+                // Mode: rentang tanggal (tanggal_awal .. tanggal_akhir)
+                $startDate = Carbon::parse($this->tanggal_awal)->format('Y-m-d');
+                $endDate = Carbon::parse($this->tanggal_akhir)->format('Y-m-d');
+                $diffDays = Carbon::parse($startDate)->diffInDays(Carbon::parse($endDate));
+
+                $presensiData = Presensi::where('pembelajaran_id', $this->pembelajaran_id)
+                    ->whereBetween('tanggal', [$startDate, $endDate])
+                    ->orderBy('tanggal')
+                    ->get();
+
+                if ($diffDays <= 62) {
+                    $period = new \DatePeriod(new \DateTime($startDate), new \DateInterval('P1D'), (new \DateTime($endDate))->modify('+1 day'));
+                    foreach ($period as $d) {
+                        $dateStrings[] = $d->format('Y-m-d');
+                    }
+                } else {
+                    $this->isCompactDateList = true;
+
+                    $jurnalDates = Jurnal::where('pembelajaran_id', $this->pembelajaran_id)
+                        ->whereBetween('tanggal', [$startDate, $endDate])
+                        ->pluck('tanggal')
+                        ->map(fn($t) => Carbon::parse($t)->format('Y-m-d'));
+
+                    $presensiDates = $presensiData->pluck('tanggal')
+                        ->map(fn($t) => Carbon::parse($t)->format('Y-m-d'));
+
+                    $dateStrings = $presensiDates->merge($jurnalDates)
+                        ->unique()
+                        ->sort()
+                        ->values()
+                        ->toArray();
+                }
+            }
+
+            foreach ($dateStrings as $dateStr) {
+                $carbonDate = Carbon::parse($dateStr);
+                $dayNum = (int) $carbonDate->format('N');
                 $this->tglList[] = [
                     'date' => $dateStr,
-                    'day' => $d->format('d'),
+                    'day' => $carbonDate->format('d'),
+                    'month_short' => $carbonDate->locale('id_ID')->translatedFormat('M'),
                     'day_num' => $dayNum,
                     'day_name' => $dayNames[$dayNum] ?? '',
                     'is_today' => $dateStr === date('Y-m-d'),
@@ -119,19 +292,15 @@ new class extends Component {
                 ->get()
                 ->sortBy(fn($m) => $m->siswa->nama ?? '', SORT_NATURAL | SORT_FLAG_CASE);
 
-            // Fetch presensi for this month
-            $presensiData = Presensi::where('pembelajaran_id', $this->pembelajaran_id)
-                ->where('tanggal', 'like', $this->bulan . '-%')
-                ->get();
-
             $presensiMap = [];
             $datesWithPresensi = [];
             foreach ($presensiData as $p) {
-                $presensiMap[$p->siswa_id][$p->tanggal] = $p->status;
+                $tglKey = Carbon::parse($p->tanggal)->format('Y-m-d');
+                $presensiMap[$p->siswa_id][$tglKey] = $p->status;
                 if (in_array($p->status, ['H', 'I', 'S', 'A'])) {
-                    $datesWithPresensi[$p->tanggal] = true;
-                    if (isset($this->dailyTotals[$p->tanggal])) {
-                        $this->dailyTotals[$p->tanggal][$p->status]++;
+                    $datesWithPresensi[$tglKey] = true;
+                    if (isset($this->dailyTotals[$tglKey])) {
+                        $this->dailyTotals[$tglKey][$p->status]++;
                     }
                 }
             }
@@ -247,6 +416,67 @@ new class extends Component {
         $this->dispatch('toast', message: 'Semua siswa ditandai Hadir pada tanggal ' . Carbon::parse($tanggal)->format('d/m/Y'), type: 'success');
     }
 
+    public function getActiveTahunAjaranProperty()
+    {
+        $tahunAjaranId = session('tahun_ajaran_id');
+        if ($tahunAjaranId) {
+            $ta = TahunAjaran::find($tahunAjaranId);
+            if ($ta) {
+                return $ta;
+            }
+        }
+
+        return TahunAjaran::where('aktif', 'y')->first();
+    }
+
+    public function getPeriodeLabelProperty(): string
+    {
+        if ($this->periode === 'tahun_ajaran') {
+            $taNama = $this->selectedPembelajaran?->tahunAjaran?->nama
+                ?? $this->activeTahunAjaran?->nama
+                ?? session('tahun_ajaran_nama')
+                ?? '-';
+            return 'Tahun Ajaran Aktif (' . $taNama . ')';
+        }
+
+        if ($this->periode === 'tanggal') {
+            try {
+                if (!empty($this->tanggal_awal) && !empty($this->tanggal_akhir)) {
+                    $awal = Carbon::parse($this->tanggal_awal)->locale('id_ID')->translatedFormat('d M Y');
+                    $akhir = Carbon::parse($this->tanggal_akhir)->locale('id_ID')->translatedFormat('d M Y');
+                    return "$awal – $akhir";
+                }
+            } catch (\Exception $e) {
+                return 'Rentang Tanggal Tidak Valid';
+            }
+
+            return 'Rentang Tanggal';
+        }
+
+        if (preg_match('/^\d{4}-\d{2}$/', (string) $this->bulan)) {
+            return Carbon::parse($this->bulan . '-01')->locale('id_ID')->isoFormat('MMMM YYYY');
+        }
+
+        return 'Bulan Tidak Valid';
+    }
+
+    public function getExportParamsProperty(): array
+    {
+        $params = [
+            'pembelajaran_id' => $this->pembelajaran_id,
+            'periode' => $this->periode,
+        ];
+
+        if ($this->periode === 'bulan') {
+            $params['bulan'] = $this->bulan;
+        } elseif ($this->periode === 'tanggal') {
+            $params['tanggal_awal'] = $this->tanggal_awal;
+            $params['tanggal_akhir'] = $this->tanggal_akhir;
+        }
+
+        return $params;
+    }
+
     public function getPembelajaranListProperty()
     {
         $tahunAjaranId = session('tahun_ajaran_id') ?? TahunAjaran::where('aktif', 'y')->value('id');
@@ -292,7 +522,7 @@ new class extends Component {
         <h5 class="fw-bold mb-2">REKAPITULASI PRESENSI KEHADIRAN SISWA</h5>
         <div class="small text-muted mb-2">
             <strong>Mata Pelajaran / Sesi:</strong> {{ $selectedPembelajaran->keterangan ?? '-' }} |
-            <strong>Bulan:</strong> {{ Carbon::parse($bulan . '-01')->locale('id_ID')->isoFormat('MMMM YYYY') }} |
+            <strong>Periode:</strong> {{ $this->periodeLabel }} |
             <strong>Tahun Ajaran:</strong> {{ session('tahun_ajaran_nama') ?? ($selectedPembelajaran->tahunAjaran->nama ?? '-') }}
         </div>
         <hr class="my-2 border-dark">
@@ -302,7 +532,7 @@ new class extends Component {
     <div class="d-print-none flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-6">
         <div>
             <h1 class="text-2xl md:text-3xl font-extrabold font-display text-gradient-logo m-0">Rekap Presensi Kehadiran</h1>
-            <p class="text-xs md:text-sm text-slate-500 dark:text-slate-400 m-0 mt-0.5">Monitoring dan rekapitulasi kehadiran siswa bulanan</p>
+            <p class="text-xs md:text-sm text-slate-500 dark:text-slate-400 m-0 mt-0.5">Monitoring dan rekapitulasi kehadiran siswa per bulan, tahun ajaran aktif, atau rentang tanggal</p>
         </div>
 
         <div wire:key="breadcrumb-wrapper" wire:ignore>
@@ -312,9 +542,9 @@ new class extends Component {
 
     {{-- FILTER CONTROLS PANEL --}}
     <div class="d-print-none glass-panel p-3 md:p-4 rounded-2xl border border-slate-200/90 dark:border-cyan-500/20 shadow-sm mb-4">
-        <div class="row g-3 align-items-center">
+        <div class="row g-3 align-items-start">
             {{-- Pembelajaran Selector --}}
-            <div class="col-12 col-md-5">
+            <div class="col-12 col-lg-4">
                 <label class="form-label small font-bold text-slate-700 dark:text-slate-300 mb-1 d-flex align-items-center gap-1">
                     <i class="bi bi-journal-bookmark-fill text-sky-500"></i> Pilih Pembelajaran / Kelas
                 </label>
@@ -331,27 +561,88 @@ new class extends Component {
                 </select>
             </div>
 
-            {{-- Month Navigator --}}
-            <div class="col-12 col-md-4">
+            {{-- Periode Selector & Dynamic Inputs --}}
+            <div class="col-12 col-lg-5">
                 <label class="form-label small font-bold text-slate-700 dark:text-slate-300 mb-1 d-flex align-items-center gap-1">
-                    <i class="bi bi-calendar-month text-cyan-500"></i> Periode Bulan
+                    <i class="bi bi-calendar-range text-cyan-500"></i> Periode Rekap
                 </label>
-                <div class="input-group input-group-sm">
-                    <button type="button" wire:click="prevMonth" class="btn btn-outline-secondary" title="Bulan Sebelumnya">
-                        <i class="bi bi-chevron-left"></i>
+
+                {{-- Pilihan Tipe Periode --}}
+                <div class="inline-flex w-full p-0.5 rounded-xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 mb-2">
+                    <button type="button" wire:click="setPeriode('bulan')"
+                            class="flex-1 py-1 px-2 rounded-lg text-[11px] font-bold transition-all {{ $periode === 'bulan' ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-cyan-400 shadow-xs' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700' }}">
+                        Bulanan
                     </button>
-                    <input type="month" wire:model.live="bulan" class="form-control text-center font-bold">
-                    <button type="button" wire:click="nextMonth" class="btn btn-outline-secondary" title="Bulan Berikutnya">
-                        <i class="bi bi-chevron-right"></i>
+                    <button type="button" wire:click="setPeriode('tahun_ajaran')"
+                            class="flex-1 py-1 px-2 rounded-lg text-[11px] font-bold transition-all {{ $periode === 'tahun_ajaran' ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-cyan-400 shadow-xs' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700' }}">
+                        Tahun Ajaran Aktif
                     </button>
-                    <button type="button" wire:click="setBulanCurrent" class="btn btn-outline-primary" title="Bulan Ini">
-                        Hari Ini
+                    <button type="button" wire:click="setPeriode('tanggal')"
+                            class="flex-1 py-1 px-2 rounded-lg text-[11px] font-bold transition-all {{ $periode === 'tanggal' ? 'bg-white dark:bg-slate-900 text-sky-600 dark:text-cyan-400 shadow-xs' : 'text-slate-500 dark:text-slate-400 hover:text-slate-700' }}">
+                        Rentang Tanggal
                     </button>
                 </div>
+
+                @if ($periode === 'bulan')
+                    <div class="input-group input-group-sm">
+                        <button type="button" wire:click="prevMonth" class="btn btn-outline-secondary" title="Bulan Sebelumnya">
+                            <i class="bi bi-chevron-left"></i>
+                        </button>
+                        <input type="month" wire:model.live="bulan" class="form-control text-center font-bold @error('bulan') is-invalid @enderror">
+                        <button type="button" wire:click="nextMonth" class="btn btn-outline-secondary" title="Bulan Berikutnya">
+                            <i class="bi bi-chevron-right"></i>
+                        </button>
+                        <button type="button" wire:click="setBulanCurrent" class="btn btn-outline-primary" title="Bulan Ini">
+                            Hari Ini
+                        </button>
+                    </div>
+                    @error('bulan')
+                        <div class="text-[11px] text-rose-600 dark:text-rose-400 font-semibold mt-1 flex items-center gap-1">
+                            <i class="bi bi-exclamation-circle-fill"></i> {{ $message }}
+                        </div>
+                    @enderror
+                @elseif ($periode === 'tahun_ajaran')
+                    <div class="px-3 py-1.5 rounded-xl bg-sky-50/80 dark:bg-sky-950/30 border border-sky-200/80 dark:border-cyan-500/30 text-xs text-sky-800 dark:text-cyan-300 flex items-center justify-between gap-2">
+                        <span class="flex items-center gap-1.5 font-semibold">
+                            <i class="bi bi-mortarboard-fill"></i>
+                            <span>TA Aktif: <strong>{{ $this->activeTahunAjaran?->nama ?? session('tahun_ajaran_nama') ?? '-' }}</strong></span>
+                        </span>
+                        <span class="text-[10px] opacity-80">Semua pertemuan tercatat</span>
+                    </div>
+                @else
+                    <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <div>
+                            <div class="input-group input-group-sm">
+                                <span class="input-group-text text-[11px] font-semibold bg-slate-50 dark:bg-slate-800">Awal</span>
+                                <input type="date"
+                                       wire:model.live="tanggal_awal"
+                                       class="form-control font-semibold @error('tanggal_awal') is-invalid @enderror">
+                            </div>
+                            @error('tanggal_awal')
+                                <div class="text-[11px] text-rose-600 dark:text-rose-400 font-semibold mt-1 flex items-center gap-1">
+                                    <i class="bi bi-exclamation-circle-fill"></i> {{ $message }}
+                                </div>
+                            @enderror
+                        </div>
+                        <div>
+                            <div class="input-group input-group-sm">
+                                <span class="input-group-text text-[11px] font-semibold bg-slate-50 dark:bg-slate-800">Akhir</span>
+                                <input type="date"
+                                       wire:model.live="tanggal_akhir"
+                                       class="form-control font-semibold @error('tanggal_akhir') is-invalid @enderror">
+                            </div>
+                            @error('tanggal_akhir')
+                                <div class="text-[11px] text-rose-600 dark:text-rose-400 font-semibold mt-1 flex items-center gap-1">
+                                    <i class="bi bi-exclamation-circle-fill"></i> {{ $message }}
+                                </div>
+                            @enderror
+                        </div>
+                    </div>
+                @endif
             </div>
 
             {{-- Live Search --}}
-            <div class="col-12 col-md-3">
+            <div class="col-12 col-lg-3">
                 <label class="form-label small font-bold text-slate-700 dark:text-slate-300 mb-1 d-flex align-items-center gap-1">
                     <i class="bi bi-search text-slate-400"></i> Cari Siswa
                 </label>
@@ -373,10 +664,15 @@ new class extends Component {
         {{-- Action Buttons & Filter Chips Bar --}}
         @if ($pembelajaran_id)
             <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 mt-3 border-t border-slate-200/60 dark:border-slate-700/60">
-                <div class="flex items-center gap-2">
+                <div class="flex items-center gap-2 flex-wrap">
                     <span class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-semibold bg-sky-50 dark:bg-sky-950/30 text-sky-700 dark:text-cyan-400 border border-sky-200/70 dark:border-cyan-500/30">
-                        <i class="bi bi-calendar3"></i> Periode: {{ \Carbon\Carbon::parse($bulan . '-01')->translatedFormat('F Y') }}
+                        <i class="bi bi-calendar3"></i> Periode: {{ $this->periodeLabel }}
                     </span>
+                    @if ($isCompactDateList && count($tglList) > 0)
+                        <span class="text-[11px] text-slate-500 dark:text-slate-400">
+                            ({{ count($tglList) }} tanggal pertemuan tercatat)
+                        </span>
+                    @endif
                 </div>
 
                 <div class="flex items-center gap-2 flex-wrap">
@@ -387,8 +683,8 @@ new class extends Component {
                         <span>Input Presensi Hari Ini</span>
                     </a>
 
-                    @if (count($rekap) > 0)
-                        <a href="{{ route('pembelajaran.presensi.export', ['pembelajaran_id' => $pembelajaran_id, 'bulan' => $bulan]) }}"
+                    @if (count($rekap) > 0 && !$errors->hasAny(['bulan', 'tanggal_awal', 'tanggal_akhir']))
+                        <a href="{{ route('pembelajaran.presensi.export', $this->exportParams) }}"
                            class="btn btn-outline-success btn-sm rounded-xl px-3 py-2 text-xs font-semibold inline-flex items-center gap-1.5 shadow-xs">
                             <i class="bi bi-file-earmark-excel"></i>
                             <span>Ekspor Excel</span>
@@ -539,7 +835,7 @@ new class extends Component {
             <div class="p-3 bg-slate-50 dark:bg-slate-800/80 rounded-2xl border border-slate-200 dark:border-slate-700 flex items-center justify-between text-xs">
                 <div>
                     <span class="font-bold text-slate-700 dark:text-slate-200">{{ $selectedPembelajaran->keterangan ?? '-' }}</span>
-                    <div class="text-[11px] text-slate-400 mt-0.5">{{ Carbon::parse($bulan . '-01')->locale('id_ID')->isoFormat('MMMM YYYY') }} • {{ count($tglList) }} Hari</div>
+                    <div class="text-[11px] text-slate-400 mt-0.5">{{ $this->periodeLabel }} • {{ count($tglList) }} {{ $isCompactDateList ? 'Pertemuan' : 'Hari' }}</div>
                 </div>
                 <span class="badge bg-primary/10 text-primary border border-primary/20 rounded-xl px-2.5 py-1 font-bold">
                     {{ $this->filteredRekap->count() }} Siswa
@@ -585,35 +881,43 @@ new class extends Component {
                             <span class="text-[9px] text-slate-400 font-normal">Ketuk tanggal untuk ubah status</span>
                         </div>
                         
-                        <div class="grid grid-cols-7 gap-1">
-                            @foreach ($tglList as $t)
-                                @php
-                                    $d = $t['date'];
-                                    $st = $r['tgl'][$d] ?? '-';
-                                    $bgBadge = $st === 'H' ? 'bg-emerald-500 text-white' : 
-                                              ($st === 'I' ? 'bg-sky-500 text-white' : 
-                                              ($st === 'S' ? 'bg-amber-500 text-white' : 
-                                              ($st === 'A' ? 'bg-rose-500 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-400')));
-                                @endphp
-                                <button type="button"
-                                    x-data="{
-                                        cycle() {
-                                            const cycle = ['-', 'H', 'I', 'S', 'A'];
-                                            const cur = '{{ $st }}';
-                                            const next = cycle[(cycle.indexOf(cur) + 1) % cycle.length];
-                                            $wire.updateCell('{{ $r['id'] }}', '{{ $d }}', next);
-                                        }
-                                    }"
-                                    @click="cycle()"
-                                    class="p-1 rounded-xl text-center border border-slate-100 dark:border-slate-800/80 transition active:scale-90 flex flex-col items-center justify-center {{ $t['is_today'] ? 'ring-2 ring-cyan-500' : '' }}"
-                                    title="{{ Carbon::parse($d)->translatedFormat('d M Y') }}">
-                                    <span class="text-[9px] text-slate-400 uppercase font-mono">{{ $t['day'] }}</span>
-                                    <span class="w-5 h-5 rounded-lg flex items-center justify-center text-[10px] font-black {{ $bgBadge }}">
-                                        {{ $st }}
-                                    </span>
-                                </button>
-                            @endforeach
-                        </div>
+                        @if (count($tglList) > 0)
+                            <div class="grid grid-cols-7 gap-1">
+                                @foreach ($tglList as $t)
+                                    @php
+                                        $d = $t['date'];
+                                        $st = $r['tgl'][$d] ?? '-';
+                                        $bgBadge = $st === 'H' ? 'bg-emerald-500 text-white' : 
+                                                  ($st === 'I' ? 'bg-sky-500 text-white' : 
+                                                  ($st === 'S' ? 'bg-amber-500 text-white' : 
+                                                  ($st === 'A' ? 'bg-rose-500 text-white' : 'bg-slate-100 dark:bg-slate-800 text-slate-400')));
+                                    @endphp
+                                    <button type="button"
+                                        x-data="{
+                                            cycle() {
+                                                const cycle = ['-', 'H', 'I', 'S', 'A'];
+                                                const cur = '{{ $st }}';
+                                                const next = cycle[(cycle.indexOf(cur) + 1) % cycle.length];
+                                                $wire.updateCell('{{ $r['id'] }}', '{{ $d }}', next);
+                                            }
+                                        }"
+                                        @click="cycle()"
+                                        class="p-1 rounded-xl text-center border border-slate-100 dark:border-slate-800/80 transition active:scale-90 flex flex-col items-center justify-center {{ $t['is_today'] ? 'ring-2 ring-cyan-500' : '' }}"
+                                        title="{{ Carbon::parse($d)->translatedFormat('d M Y') }}">
+                                        <span class="text-[9px] text-slate-400 uppercase font-mono leading-tight">
+                                            {{ $t['day'] }}@if($periode !== 'bulan')<span class="block text-[7px] opacity-80">{{ $t['month_short'] }}</span>@endif
+                                        </span>
+                                        <span class="w-5 h-5 rounded-lg flex items-center justify-center text-[10px] font-black mt-0.5 {{ $bgBadge }}">
+                                            {{ $st }}
+                                        </span>
+                                    </button>
+                                @endforeach
+                            </div>
+                        @else
+                            <div class="text-center text-[11px] text-slate-400 py-2">
+                                Belum ada catatan presensi pada periode ini.
+                            </div>
+                        @endif
                     </div>
                 </div>
             @empty
@@ -633,7 +937,7 @@ new class extends Component {
                         {{ $selectedPembelajaran->keterangan ?? '-' }}
                     </span>
                     <span class="text-xs text-slate-500 dark:text-slate-400">
-                        Periode: <strong>{{ Carbon::parse($bulan . '-01')->locale('id_ID')->isoFormat('MMMM YYYY') }}</strong> ({{ count($tglList) }} Hari)
+                        Periode: <strong>{{ $this->periodeLabel }}</strong> ({{ count($tglList) }} {{ $isCompactDateList ? 'Pertemuan' : 'Hari' }})
                     </span>
                 </div>
 
@@ -660,10 +964,13 @@ new class extends Component {
                                     $colBg = $t['is_today'] ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300' : ($t['is_sunday'] ? 'bg-slate-100/80 dark:bg-slate-800 text-rose-500' : '');
                                 @endphp
                                 <th class="text-center p-1 font-mono {{ $colBg }}" 
-                                    style="width: 32px; min-width: 32px;"
-                                    title="{{ $t['date'] }} ({{ $t['day_name'] }})">
+                                    style="width: {{ $periode !== 'bulan' ? '38px' : '32px' }}; min-width: {{ $periode !== 'bulan' ? '38px' : '32px' }};"
+                                    title="{{ Carbon::parse($t['date'])->translatedFormat('d M Y') }} ({{ $t['day_name'] }})">
                                     <div class="text-[9px] uppercase tracking-tighter opacity-75">{{ $t['day_name'] }}</div>
                                     <div class="text-xs font-bold leading-tight">{{ $t['day'] }}</div>
+                                    @if ($periode !== 'bulan')
+                                        <div class="text-[8px] font-semibold text-sky-600 dark:text-cyan-400 leading-none">{{ $t['month_short'] }}</div>
+                                    @endif
                                 </th>
                             @endforeach
                             <th class="text-center font-bold text-success bg-light dark:bg-slate-800" style="width: 36px; min-width: 36px;" title="Total Hadir">H</th>
@@ -718,7 +1025,7 @@ new class extends Component {
                     </tbody>
                     <tfoot class="sticky-tfoot d-print-none">
                         <tr class="fw-bold text-xs bg-slate-100 dark:bg-slate-800">
-                            <td colspan="2" class="sticky-col-nama px-3 py-2 text-end uppercase tracking-wider font-display">
+                            <td colspan="2" class="sticky-col-nama sticky-tfoot-label px-3 py-2 text-end uppercase tracking-wider font-display">
                                 Total Hadir Harian:
                             </td>
                             @foreach ($tglList as $t)
@@ -755,6 +1062,17 @@ new class extends Component {
                 </div>
             </div>
         </div>
+    @elseif ($errors->hasAny(['bulan', 'tanggal_awal', 'tanggal_akhir']))
+        {{-- EMPTY STATE: PERIODE VALIDATION ERROR --}}
+        <div class="glass-panel p-5 rounded-3xl border border-rose-500/30 text-center my-4 shadow-sm bg-rose-500/5">
+            <div class="w-16 h-16 rounded-2xl bg-rose-500/15 text-rose-600 d-inline-flex align-items-center justify-center text-3xl mb-3">
+                <i class="bi bi-calendar-x"></i>
+            </div>
+            <h5 class="font-extrabold text-slate-800 dark:text-slate-100 font-display mb-1">Periode Tanggal Tidak Valid</h5>
+            <p class="text-rose-600 dark:text-rose-400 text-sm max-w-md mx-auto mb-0 font-medium">
+                {{ $errors->first() }}
+            </p>
+        </div>
     @elseif (!$pembelajaran_id)
         {{-- EMPTY STATE: NO PEMBELAJARAN SELECTED --}}
         <div class="glass-panel p-5 rounded-3xl border border-slate-200/90 dark:border-cyan-500/20 text-center my-4 shadow-sm">
@@ -763,7 +1081,7 @@ new class extends Component {
             </div>
             <h5 class="font-extrabold text-slate-800 dark:text-slate-100 font-display mb-1">Pilih Pembelajaran Terlebih Dahulu</h5>
             <p class="text-slate-500 dark:text-slate-400 text-sm max-w-md mx-auto mb-4">
-                Silakan pilih salah satu mata pelajaran / kelas pada menu dropdown di atas untuk melihat tabel rekap presensi bulanan secara menyeluruh.
+                Silakan pilih salah satu mata pelajaran / kelas pada menu dropdown di atas untuk melihat tabel rekap presensi secara menyeluruh.
             </p>
             <div class="d-flex justify-content-center gap-2 flex-wrap">
                 @foreach ($this->pembelajaranList->take(6) as $p)
@@ -851,11 +1169,19 @@ new class extends Component {
             position: sticky;
             bottom: 0;
             z-index: 20;
+            background: #f1f5f9 !important;
+            border-top: 2px solid #cbd5e1 !important;
             box-shadow: 0 -2px 4px rgba(0,0,0,0.03);
         }
 
-        .sticky-tfoot .sticky-col-nama {
-            z-index: 25;
+        .sticky-tfoot .sticky-tfoot-label {
+            left: 0;
+            z-index: 30;
+        }
+
+        [data-theme="dark"] .sticky-tfoot td {
+            background: #111e33 !important;
+            border-top: 2px solid #334155 !important;
         }
 
         .cell-presensi {

@@ -14,17 +14,53 @@ class PresensiController extends Controller
 {
     public function export(Request $request)
     {
-        $request->validate([
+        $periode = $request->input('periode', 'bulan');
+
+        $rules = [
             'pembelajaran_id' => 'required',
-            'bulan' => 'required|date_format:Y-m'
-        ]);
+            'periode' => 'nullable|in:bulan,tahun_ajaran,tanggal',
+        ];
+
+        if ($periode === 'bulan') {
+            $rules['bulan'] = 'required|date_format:Y-m';
+        } elseif ($periode === 'tanggal') {
+            $rules['tanggal_awal'] = 'required|date';
+            $rules['tanggal_akhir'] = [
+                'required',
+                'date',
+                \Illuminate\Validation\Rule::when(
+                    !empty($request->tanggal_awal) && strtotime((string) $request->tanggal_awal) !== false,
+                    ['after_or_equal:tanggal_awal']
+                ),
+                function ($attribute, $value, $fail) use ($request) {
+                    if ($request->tanggal_awal && strtotime((string) $request->tanggal_awal) !== false && $value && strtotime((string) $value) !== false) {
+                        $start = \Carbon\Carbon::parse($request->tanggal_awal);
+                        $end = \Carbon\Carbon::parse($value);
+                        if ($end->gte($start) && $start->diffInDays($end) > 366) {
+                            $fail('Rentang tanggal maksimal 366 hari (1 tahun).');
+                        }
+                    }
+                },
+            ];
+        }
+
+        $request->validate($rules);
+
+        $suffix = match ($periode) {
+            'tahun_ajaran' => 'tahun-ajaran-aktif',
+            'tanggal' => $request->tanggal_awal . '-sd-' . $request->tanggal_akhir,
+            default => $request->bulan,
+        };
 
         return Excel::download(
             new RekapPresensiExport(
                 $request->pembelajaran_id,
-                $request->bulan
+                $request->bulan,
+                $periode,
+                $request->tanggal_awal,
+                $request->tanggal_akhir
             ),
-            'rekap-presensi.xlsx'
+            'rekap-presensi-' . $suffix . '.xlsx'
         );
     }
     public function index(Request $request)
